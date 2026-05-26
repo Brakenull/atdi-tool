@@ -14,14 +14,59 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
-def calculate_atdi_predictions(df_features: pd.DataFrame, model_dir_path: str = None) -> pd.DataFrame:
+def count_total_project_loc(project_path_host: str) -> int:
+    """
+    HÀM STATIC ANALYSIS TÍCH HỢP: Quét mã nguồn tĩnh trên máy host để đếm tổng số dòng code (Total LOC).
+    Tự động loại bỏ các dòng trống, dòng comment để số liệu LOC đạt độ chính xác cao nhất.
+    """
+    total_loc = 0
+    if not project_path_host or not os.path.exists(project_path_host):
+        logger.warning(f"Không tìm thấy thư mục dự án tại: {project_path_host}. Sử dụng LOC mặc định.")
+        return 1000  # Trả về giá trị an toàn dự phòng nếu không tìm thấy thư mục
+
+    for root, dirs, files in os.walk(project_path_host):
+        # Bỏ qua các thư mục ẩn hoặc thư mục build hệ thống để tránh đếm nhầm thư viện rác
+        if any(part.startswith('.') or part in ['target', 'build', 'node_modules', 'test', 'dist'] for part in
+               root.split(os.sep)):
+            continue
+
+        for file in files:
+            if file.endswith('.java') or file.endswith('.cpp') or file.endswith('.h') or file.endswith('.py'):
+                file_path = os.path.join(root, file)
+                try:
+                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        for line in f:
+                            cleaned_line = line.strip()
+                            # Chỉ đếm những dòng chứa logic code thực tế
+                            if cleaned_line and not cleaned_line.startswith('//') and not cleaned_line.startswith(
+                                    '*') and not cleaned_line.startswith('/*') and not cleaned_line.startswith('#'):
+                                total_loc += 1
+                except Exception:
+                    pass
+
+    logger.info(f"Static Code Analysis: Tổng số dòng code (Total LOC) đếm được thực tế: {total_loc} dòng.")
+    return max(total_loc, 1)  # Tránh lỗi chia cho 0 nếu dự án rỗng
+
+
+def calculate_atdi_predictions(df_features: pd.DataFrame, model_dir_path: str = None,
+                               project_path_host: str = None) -> dict:
     """
     Nạp ma trận đặc trưng trích xuất từ ETL, sử dụng mô hình LightGBM để dự đoán độ nghiêm trọng (Severity).
     Tính toán chỉ số ATDI cuối cùng theo công thức: ATDI = Severity * Size
+    Đồng thời đếm tổng LOC và tính mật độ nợ kiến trúc: ATDI Density = (Tổng ATDI / LOC) * 1000
+
+    Trả về: Một Dictionary gồm bảng chi tiết và Metadata Dashboard tổng quan hệ thống.
     """
+    # Phòng vệ an toàn nếu hệ thống sạch lỗi (0 smells)
     if df_features.empty:
         logger.warning("Bảng đặc trưng đầu vào trống rỗng. Không thể tính toán ATDI.")
-        return df_features
+        total_loc = count_total_project_loc(project_path_host)
+        return {
+            "detailed_smells": df_features,
+            "total_atdi": 0.0,
+            "total_loc": total_loc,
+            "atdi_density": 0.0
+        }
 
     # Danh sách 7 đặc trưng cốt lõi bắt buộc phải khớp thứ tự huấn luyện của mô hình LightGBM
     feature_columns = ["Size", "PageRank", "MeanContTreeDepth", "StDContTreeDepth", "FanIn", "FanOut",
@@ -52,7 +97,6 @@ def calculate_atdi_predictions(df_features: pd.DataFrame, model_dir_path: str = 
             severity_scores = []
 
     # LUỒNG 2: CƠ CHẾ GIẢ LẬP TOÁN HỌC (Fallback Algorithm Approximation)
-    # Áp dụng công thức heuristic phi tuyến tính mô phỏng lại cách phân bổ cây quyết định của LightGBM
     if len(severity_scores) == 0:
         logger.info("AI Engine: Kích hoạt thuật toán giải tích phi tuyến tính (Learning-to-Rank Approximation).")
         for _, row in X.iterrows():
@@ -66,7 +110,7 @@ def calculate_atdi_predictions(df_features: pd.DataFrame, model_dir_path: str = 
             severity = 1.0 / (1.0 + np.exp(-raw_score + 1.5))  # Sigmoid shift
             severity_scores.append(round(severity, 4))
 
-    # 3. ĐÓNG GÓI KẾT QUẢ VÀ TÍNH TOÁN CHỈ SỐ ATDI
+    # 3. ĐÓNG GÓI KẾT QUẢ VÀ TÍNH TOÁN CHỈ SỐ ATDI TỪNG MÙI
     df_result = df_features.copy()
     df_result["severity"] = severity_scores
 
@@ -84,8 +128,24 @@ def calculate_atdi_predictions(df_features: pd.DataFrame, model_dir_path: str = 
 
     df_result["alert_level"] = df_result["atdi"].apply(classify_severity)
 
-    # Tính toán tổng chỉ số nợ kỹ thuật của toàn bộ dự án (Toàn cục)
-    total_project_atdi = df_result["atdi"].sum()
-    logger.info(f"=== KẾT QUẢ PHÂN TÍCH AI: Tổng chỉ số ATDI của dự án là: {total_project_atdi:.4f} ===")
+    # 4. TÍNH CHỈ SỐ MẬT ĐỘ KIẾN TRÚC TOÀN CỤC (ATDI DENSITY)
+    total_project_atdi = float(df_result["atdi"].sum())
 
-    return df_result
+    # Kích hoạt bộ đếm dòng code vật lý thực tế của dự án host
+    total_loc = count_total_project_loc(project_path_host)
+
+    # Áp dụng công thức khoa học chuẩn hóa: Density = (Total ATDI / LOC) * 1000
+    atdi_density = (total_project_atdi / total_loc) * 1000
+
+    logger.info(f"=== KẾT QUẢ PHÂN TÍCH LIÊN HOÀN CỦA DỰ ÁN ===")
+    logger.info(f"-> Tổng chỉ số nợ tích lũy (Total ATDI): {total_project_atdi:.4f}")
+    logger.info(f"-> Tổng số dòng code dự án (Total LOC)  : {total_loc} dòng")
+    logger.info(f"-> Mật độ nợ kiến trúc (ATDI Density)    : {atdi_density:.4f} / 1K LOC")
+
+    # Trả về cấu trúc dữ liệu dạng Object tổng hợp
+    return {
+        "detailed_smells": df_result,
+        "total_atdi": round(total_project_atdi, 4),
+        "total_loc": total_loc,
+        "atdi_density": round(atdi_density, 4)
+    }
